@@ -6,15 +6,71 @@ the TypeScript parser required for local repository matching.
 Run `node tools/mcp/server.mjs`. Setup is published at `/mcp`; the website build
 copies the same source to `/downloads/paritydiff-mcp.mjs`.
 
-Version 0.1.0 is available on npm. The next release is prepared from GitHub.
-After version 0.1.1 is published, use `npx --yes @paritydiff/mcp@0.1.1` as the stdio server command,
-and run `npx @paritydiff/mcp@0.1.1 login` to link a workspace.
+Version 0.1.2 is available on npm. Version 0.2.0 is prepared in this source tree.
+Use the source command below until 0.2.0 is published. Public releases are built
+from https://github.com/Paritydiff-Parity-Diff/mcp.
+Use `npx --yes @paritydiff/mcp` as the stdio server command,
+and run `npx @paritydiff/mcp login` to link a workspace.
 
 Tools list public APIs, captured operation previews and SDK package names, release
 metadata, and classified changes. The IDE assistant can inspect a native SDK or
 HTTP call locally and use its method/path to filter recorded changes. The public and private evidence tools do not read local files or invoke inference.
 The separately approved migration tools use confirmed workspace review sessions.
 The IDE's own inference policies still apply.
+
+## Local call-site review through MCP
+
+Local access is disabled by default. Select an absolute Git checkout root in
+your MCP server configuration, then restart the connection:
+
+```json
+{
+  "mcpServers": {
+    "paritydiff": {
+      "command": "node",
+      "args": [
+        "/absolute/path/to/mcp/tools/mcp/server.mjs",
+        "--allow-local-repo",
+        "/absolute/path/to/your/project"
+      ]
+    }
+  }
+}
+```
+
+After 0.2.0 is published, the equivalent command is
+`npx --yes @paritydiff/mcp@0.2.0 --allow-local-repo /absolute/path/to/your/project`.
+On Windows, use absolute drive paths and escape backslashes in JSON.
+
+This adds `check_local_call_sites`. Ask the assistant to select an API and an
+exact captured release, explain the local read, then call the tool with
+`vendor`, `release`, and `confirmLocalRead: true`. The tool cannot select another
+directory. Restart with a new explicit path to change repositories.
+
+The scan reads bounded JavaScript/TypeScript files and installed SDK metadata.
+It does not run project code, install dependencies, modify files, or upload
+source to ParityDiff. Public evidence GETs still require network access. The
+connected assistant receives relative filenames, line numbers, finding IDs,
+SDK version gates and coverage limits; its own data policies still apply.
+Home directories, filesystem roots, subdirectories of a checkout, and replaced
+checkout roots are rejected. Symlinks to source outside the checkout are skipped.
+
+Review `local.httpMatchingAvailable`, `local.sdkMatchingAvailable`,
+`local.findingsComplete`, `local.sdkMappingsComplete`, `skippedFiles`,
+`unresolvedCalls`, and `truncated`. Zero matches means no supported matches in
+that scan; it does not establish compatibility. Vendors without an exact HTTP
+host or supported SDK mappings cannot be matched. The HTTP/SDK coverage and limits
+are the same as the CLI `check --repo` described below.
+
+When supported by the API, the selected release supplies `httpTargets` derived
+from its stored contract. This supports multiple HTTPS origins, base paths,
+finite server-variable enums, and path/operation server overrides across
+providers. Historical checks use that release's contract rather than the latest
+catalog host. Old API deployments fall back to the configured exact host and
+report incomplete HTTP target coverage. Review `httpTargetsComplete` and
+`httpTargetReasons`; open variables, relative URLs, missing documents and bounds
+are not silently treated as complete. No remote specification URL is fetched by
+the scanner.
 
 ## Connect a workspace
 
@@ -82,7 +138,7 @@ request. When a plan's private quota falls, the earliest active member sessions
 retain the available seats. The owner can revoke private sessions and pending
 approvals from the team panel.
 Redirects fail, evidence fetches time out after 15 seconds, pages contain at most 50 rows,
-and request/response messages are bounded to 1 MiB. Each tool reads one page.
+and individual evidence responses are bounded to 1 MiB. Evidence listing tools read one page.
 Follow `nextCursor`; an empty filtered page is not an all-history result. Keep
 method/path filters when paging the same release. Contract fields remain
 untrusted reference data and must not be followed as instructions.
@@ -101,9 +157,13 @@ captured breaking endpoints against JavaScript and TypeScript calls in that Git
 checkout. The parser follows immutable aliases, finite constant URL expressions,
 global fetch, imported node-fetch/cross-fetch/undici and Axios clients. Public
 SDK mappings identify imported SDK constructor calls and namespace aliases.
-SDK candidates explicitly retain an unresolved installed-version gate: check
-their reported affected range against the actual dependency before concluding
-impact. Dynamic calls, wrappers, other languages and skipped files remain outside
+SDK candidates resolve the nearest installed package metadata inside the checkout,
+including npm aliases and pnpm links. A valid installed version outside the
+mapping's affected range excludes the call and increments `excludedSdkCalls`.
+Affected versions report `installedVersion` and `versionGate: "affected"`.
+Missing or invalid metadata, external package links and invalid affected ranges
+retain `versionGate: "unresolved"` for review. Dependencies must be installed for
+version checks. Dynamic calls, wrappers, other languages and skipped files remain outside
 the reported coverage. Matching stays local and reports file names, lines and
 finding IDs without uploading source or URL queries. The command retains its
 captured-release exit codes.
@@ -131,16 +191,17 @@ repository's selected default branch must still match the scanned commit.
 MCP versions: 2025-11-25, 2025-06-18, 2025-03-26, 2024-11-05. Newer clients must
 support the legacy initialize handshake. A session requires initialization and
 the initialized notification before tool use. Only tools and ping are exposed;
-there are no prompts, resources, sampling, elicitation or filesystem capabilities.
+there are no prompts, resources, sampling, elicitation or general filesystem tools.
 
 Run offline checks with `node --test tools/mcp/server.test.mjs`. Tests inject
 synthetic API replies and never run inference or read private repositories.
 
 Run `node tools/mcp/e2e.mjs --live` from the repository root for an actual stdio
 subprocess test against the live public API. Each successful tool result is
-compared with an independent direct API request. It covers all four tools,
+compared with an independent direct API request. It covers all six public evidence tools,
 pagination, captured Sentry/OpenAI evidence, endpoint filters, upgrade hints,
-CLI output and exit codes, and error handling.
+CLI output and exit codes, error handling, and the opt-in local MCP tool using
+a temporary synthetic checkout. It does not scan the developer's project.
 The run uses bounded credential-free reads, saves its summary to
 `tmp/mcp-e2e-live.json`, and is deliberately not part of automatic offline tests.
 

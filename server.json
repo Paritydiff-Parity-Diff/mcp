@@ -2,18 +2,18 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.soumik15630m/paritydiff",
   "title": "ParityDiff",
-  "description": "Inspect API contract changes, review private evidence, and request validated migration drafts.",
+  "description": "Inspect captured API changes and match them to explicitly allowed local HTTP and SDK calls.",
   "websiteUrl": "https://paritydiff.com/mcp",
   "repository": {
     "url": "https://github.com/Paritydiff-Parity-Diff/mcp",
     "source": "github"
   },
-  "version": "0.1.1",
+  "version": "0.2.0",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "@paritydiff/mcp",
-      "version": "0.1.1",
+      "version": "0.2.0",
       "transport": { "type": "stdio" }
     }
   ]

@@ -1,15 +1,17 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { PassThrough } from 'node:stream';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import {
   authorizeDevice,
   callTool,
   checkRelease,
   createHandler,
+  pinLocalRepository,
   serve,
   TOOLS,
   PRIVATE_TOOLS,
@@ -40,6 +42,332 @@ const releaseRecord = (overrides = {}) => ({
   ...overrides,
 });
 const recordResponse = (record) => Response.json(record);
+
+async function readyHandler(fetcher, localRepository) {
+  const handle = createHandler(fetcher, undefined, localRepository);
+  await handle(initialize);
+  await handle({ jsonrpc: '2.0', method: 'notifications/initialized' });
+  return handle;
+}
+
+test('local MCP tool is unavailable until a checkout is explicitly allowed', async () => {
+  const handle = await readyHandler(() => assert.fail('unexpected fetch'));
+  assert.ok(
+    !(await handle(request('tools/list'))).result.tools.some(
+      (tool) => tool.name === 'check_local_call_sites',
+    ),
+  );
+  assert.equal(
+    (
+      await handle(
+        request('tools/call', {
+          name: 'check_local_call_sites',
+          arguments: { vendor: 'example', release: 'rel_example', confirmLocalRead: true },
+        }),
+      )
+    ).error.code,
+    -32602,
+  );
+});
+
+test('local MCP tool scans only the pinned checkout and never uploads source', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'paritydiff-mcp-local-'));
+  try {
+    execFileSync('git', ['init', '-q'], { cwd: dir });
+    await writeFile(
+      join(dir, 'client.ts'),
+      "fetch('https://api.example.com/v1/items/abc?secret=private-value');",
+    );
+    const handle = await readyHandler(
+      async (url, options) => {
+        assert.equal(url.origin, 'https://api.paritydiff.com');
+        assert.equal(options.method, 'GET');
+        assert.equal(options.body, undefined);
+        assert.deepEqual(options.headers, { accept: 'application/json' });
+        assert.ok(!url.href.includes('private-value'));
+        if (url.pathname.endsWith('/changes'))
+          return page([
+            { id: 'finding1', method: 'GET', path: '/v1/items/{id}', classification: 'breaking' },
+          ]);
+        if (url.pathname.endsWith('/rel_example')) return recordResponse(releaseRecord());
+        return recordResponse({ id: 'example', httpBase: 'api.example.com' });
+      },
+      await pinLocalRepository(dir),
+    );
+    const listed = (await handle(request('tools/list'))).result.tools;
+    assert.ok(listed.some((tool) => tool.name === 'check_local_call_sites'));
+    const call = (args) =>
+      handle(request('tools/call', { name: 'check_local_call_sites', arguments: args }));
+    const args = { vendor: 'example', release: 'rel_example', confirmLocalRead: true };
+    assert.equal((await call({ ...args, repo: '..' })).error.code, -32602);
+    assert.equal((await call({ ...args, confirmLocalRead: false })).error.code, -32602);
+    assert.equal((await call({ vendor: args.vendor, release: args.release })).error.code, -32602);
+    const result = await call(args);
+    assert.equal(result.result.isError, undefined);
+    const report = JSON.parse(result.result.content[0].text);
+    assert.equal(report.repositoryScanned, true);
+    assert.equal(report.local.findingsComplete, true);
+    assert.deepEqual(report.local.matches, [
+      { file: 'client.ts', line: 1, method: 'GET', findingIds: ['finding1'] },
+    ]);
+    assert.ok(!JSON.stringify(result).includes('private-value'));
+    assert.ok(!JSON.stringify(result).includes(dir));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('matches captured multi-host and base-path targets with operation overrides instead of current catalog hosts', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'paritydiff-targets-'));
+  try {
+    execFileSync('git', ['init', '-q'], { cwd: dir });
+    await writeFile(
+      join(dir, 'client.ts'),
+      [
+        "fetch('https://eu.vendor.test/v2/items/a');",
+        "fetch('https://us.vendor.test/v2/items/b');",
+        "fetch('https://eu.vendor.test/items/a');",
+        "fetch('https://eu.vendor.test.attacker.test/v2/items/a');",
+        "fetch('https://legacy.vendor.test/items/a');",
+        "fetch('https://eu.vendor.test/v2/special');",
+        "fetch('https://special.vendor.test/api/special');",
+        "fetch('https://special.vendor.test/api/blocked');",
+      ].join('\n'),
+    );
+    const captured = {
+      targets: ['eu', 'us'].map((region) => ({
+        origin: 'https://' + region + '.vendor.test',
+        basePath: '/v2',
+      })),
+      overrides: [
+        {
+          path: '/special',
+          method: 'GET',
+          targets: [{ origin: 'https://special.vendor.test', basePath: '/api' }],
+        },
+        { path: '/blocked', method: 'GET', targets: [] },
+      ],
+      complete: true,
+      reasons: [],
+    };
+    const { report } = await checkRelease(
+      'example',
+      'rel_example',
+      async (url) => {
+        if (url.pathname.endsWith('/changes'))
+          return page([
+            { id: 'items', method: 'GET', path: '/items/{id}', classification: 'breaking' },
+            { id: 'special', method: 'GET', path: '/special', classification: 'breaking' },
+            { id: 'blocked', method: 'GET', path: '/blocked', classification: 'breaking' },
+          ]);
+        if (url.pathname.endsWith('/rel_example'))
+          return recordResponse(
+            releaseRecord({
+              counts: { ...releaseRecord().counts, breaking: 3 },
+              httpTargets: captured,
+            }),
+          );
+        return recordResponse({ id: 'example', httpBase: 'legacy.vendor.test' });
+      },
+      dir,
+    );
+    assert.equal(report.local.httpTargetsComplete, true);
+    assert.deepEqual(
+      report.local.matches.map((match) => [match.line, match.findingIds]),
+      [
+        [1, ['items']],
+        [2, ['items']],
+        [7, ['special']],
+      ],
+    );
+    const { scanLocalHttp } = await import('./local-check.mjs');
+    await assert.rejects(
+      scanLocalHttp(dir, null, [], [], {
+        ...captured,
+        targets: [{ origin: 'https://user:secret@api.vendor.test', basePath: '' }],
+      }),
+      /Invalid captured HTTP/,
+    );
+    await assert.rejects(
+      scanLocalHttp(dir, null, [], [], {
+        ...captured,
+        overrides: [...captured.overrides, captured.overrides[0]],
+      }),
+      /Duplicate/,
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test(
+  'caps a large repository inventory and matching output without scanning ignored or oversized files',
+  { timeout: 60000 },
+  async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'paritydiff-mcp-stress-'));
+    try {
+      execFileSync('git', ['init', '-q'], { cwd: dir });
+      const source = "fetch('https://api.example.com/items/a');";
+      await writeFile(join(dir, '.gitignore'), 'ignored.ts\n');
+      await writeFile(join(dir, 'ignored.ts'), source);
+      await writeFile(join(dir, '000-large.ts'), ' '.repeat(512 * 1024 + 1) + source);
+      for (let offset = 0; offset < 2000; offset += 100)
+        await Promise.all(
+          Array.from({ length: 100 }, (_, i) =>
+            writeFile(join(dir, 'client-' + String(offset + i).padStart(4, '0') + '.ts'), source),
+          ),
+        );
+      const { scanLocalHttp } = await import('./local-check.mjs');
+      const report = await scanLocalHttp(dir, 'api.example.com', [
+        { id: 'finding', method: 'GET', path: '/items/{id}' },
+      ]);
+      assert.equal(report.scannedFiles, 1999);
+      assert.equal(report.skippedFiles, 2);
+      assert.equal(report.matches.length, 1000);
+      assert.equal(report.truncated, true);
+      assert.ok(report.matches.every((match) => match.file.startsWith('client-')));
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  'enforces the aggregate source-byte budget on individually valid files',
+  { timeout: 60000 },
+  async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'paritydiff-mcp-bytes-'));
+    try {
+      execFileSync('git', ['init', '-q'], { cwd: dir });
+      const source = "fetch('https://api.example.com/items/a');";
+      const padded = source.padEnd(512 * 1024, ' ');
+      await Promise.all(
+        Array.from({ length: 65 }, (_, i) =>
+          writeFile(join(dir, 'client-' + String(i).padStart(3, '0') + '.ts'), padded),
+        ),
+      );
+      const { scanLocalHttp } = await import('./local-check.mjs');
+      const report = await scanLocalHttp(dir, 'api.example.com', [
+        { id: 'finding', method: 'GET', path: '/items/{id}' },
+      ]);
+      assert.equal(report.scannedFiles, 64);
+      assert.equal(report.skippedFiles, 1);
+      assert.equal(report.matches.length, 64);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  },
+);
+
+test('rejects repeated finding IDs instead of treating their count as complete evidence', async () => {
+  await assert.rejects(
+    checkRelease(
+      'example',
+      'rel_example',
+      async (url) => {
+        if (url.pathname.endsWith('/changes'))
+          return page(
+            Array.from({ length: 2 }, () => ({
+              id: 'duplicate',
+              method: 'GET',
+              path: '/items',
+              classification: 'breaking',
+            })),
+          );
+        if (url.pathname.endsWith('/rel_example'))
+          return recordResponse(
+            releaseRecord({ counts: { ...releaseRecord().counts, breaking: 2 } }),
+          );
+        return recordResponse({ id: 'example', httpBase: 'api.example.com' });
+      },
+      '.',
+    ),
+    /Repeated captured finding/,
+  );
+});
+
+test('missing HTTP host and SDK metadata reports unavailable matching without reading files', async () => {
+  const { scanLocalHttp } = await import('./local-check.mjs');
+  const result = await scanLocalHttp('nonexistent-checkout', null, []);
+  assert.equal(result.scannedFiles, 0);
+  assert.equal(result.httpMatchingAvailable, false);
+  assert.equal(result.sdkMatchingAvailable, false);
+  assert.equal(result.reason, 'no_exact_http_host');
+  assert.deepEqual(result.matches, []);
+});
+
+test('local MCP permission rejects non-root paths and replacement checkouts', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'paritydiff-mcp-root-'));
+  const moved = dir + '-moved';
+  try {
+    await assert.rejects(pinLocalRepository('.'));
+    await assert.rejects(pinLocalRepository(dir));
+    execFileSync('git', ['init', '-q'], { cwd: dir });
+    await mkdir(join(dir, 'nested'));
+    await assert.rejects(pinLocalRepository(join(dir, 'nested')));
+    const permission = await pinLocalRepository(dir);
+    const handle = await readyHandler(() => assert.fail('unexpected fetch'), permission);
+    await rename(dir, moved);
+    await mkdir(dir);
+    execFileSync('git', ['init', '-q'], { cwd: dir });
+    const result = await handle(
+      request('tools/call', {
+        name: 'check_local_call_sites',
+        arguments: { vendor: 'example', release: 'rel_example', confirmLocalRead: true },
+      }),
+    );
+    assert.equal(result.result.isError, true);
+    assert.ok(!JSON.stringify(result).includes(dir));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+    await rm(moved, { recursive: true, force: true });
+  }
+});
+
+test('stdio startup exposes local scanning only with an explicit absolute checkout flag', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'paritydiff-mcp-stdio-'));
+  const entry = fileURLToPath(new URL('./server.mjs', import.meta.url));
+  try {
+    execFileSync('git', ['init', '-q'], { cwd: dir });
+    const input =
+      [
+        initialize,
+        { jsonrpc: '2.0', method: 'notifications/initialized' },
+        request('tools/list', {}, 2),
+      ]
+        .map((message) => JSON.stringify(message))
+        .join('\n') + '\n';
+    for (const args of [[], ['--allow-local-repo', dir]]) {
+      const output = execFileSync(process.execPath, [entry, ...args], {
+        input,
+        encoding: 'utf8',
+        timeout: 10000,
+        windowsHide: true,
+      });
+      const messages = output
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line));
+      assert.equal(messages.length, 2);
+      assert.equal(
+        messages[1].result.tools.some((tool) => tool.name === 'check_local_call_sites'),
+        args.length > 0,
+      );
+    }
+    assert.throws(
+      () =>
+        execFileSync(process.execPath, [entry, '--allow-local-repo', '.'], {
+          input,
+          timeout: 10000,
+          windowsHide: true,
+          stdio: ['pipe', 'pipe', 'pipe'],
+        }),
+      (error) => error.status === 2,
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 
 test('matches captured endpoints locally without treating shadowed fetch or lookalike hosts as usage', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'paritydiff-cli-'));
@@ -139,7 +467,7 @@ test('binds imported clients and SDK aliases, resolves finite URLs, and rejects 
     { line: 3, url: 'https://api.example.com/v1/items/a', method: 'GET' },
     { line: 3, url: 'https://api.example.com/v1/items/b', method: 'GET' },
     { line: 4, url: 'https://api.example.com/v1/items', method: 'POST' },
-    { line: 5, sdk },
+    { line: 5, sdk, sdkModule: 'vendor-sdk' },
     { line: 9, url: 'https://api.example.com', method: 'GET' },
   ]);
   assert.equal(localCalls('broken.ts', 'const value = ;'), null);
@@ -208,6 +536,110 @@ test('paginates public SDK mappings before matching a repository without uploadi
     assert.ok(calls.every(({ init }) => init.method === 'GET' && !init.body));
   } finally {
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('applies the nearest installed SDK version and preserves unresolved candidates', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'paritydiff-sdk-versions-'));
+  try {
+    execFileSync('git', ['init', '-q'], { cwd: dir });
+    const mapping = {
+      packageName: 'vendor-sdk',
+      moduleSpecifiers: ['vendor-sdk', 'sdk-alias', 'missing-sdk'],
+      symbol: 'items.create',
+      method: 'POST',
+      path: '/v1/items',
+      affectedRange: '>=1 <2',
+    };
+    const source = (name) =>
+      `import Vendor from '${name}'; const sdk = new Vendor(); sdk.items.create({});`;
+    for (const [path, version] of [
+      ['node_modules/vendor-sdk', '1.5.0'],
+      ['newer/node_modules/sdk-alias', '2.1.0'],
+      ['older/node_modules/vendor-sdk', '0.9.0'],
+    ]) {
+      await mkdir(join(dir, path), { recursive: true });
+      await writeFile(
+        join(dir, path, 'package.json'),
+        JSON.stringify({ name: 'vendor-sdk', version }),
+      );
+    }
+    for (const [path, name] of [
+      ['current.ts', 'vendor-sdk'],
+      ['newer/client.ts', 'sdk-alias'],
+      ['older/client.ts', 'vendor-sdk'],
+      ['missing.ts', 'missing-sdk'],
+    ])
+      await writeFile(join(dir, path), source(name));
+    const { scanLocalHttp } = await import('./local-check.mjs');
+    const findings = [{ id: 'sdk-change', method: 'POST', path: '/v1/items' }];
+    const report = await scanLocalHttp(dir, 'api.example.com', findings, [mapping]);
+    assert.equal(report.excludedSdkCalls, 2);
+    assert.deepEqual(
+      report.matches.map(({ file, installedVersion, versionGate }) => ({
+        file,
+        installedVersion,
+        versionGate,
+      })),
+      [
+        { file: 'current.ts', installedVersion: '1.5.0', versionGate: 'affected' },
+        { file: 'missing.ts', installedVersion: undefined, versionGate: 'unresolved' },
+      ],
+    );
+    const invalid = await scanLocalHttp(dir, 'api.example.com', findings, [
+      { ...mapping, affectedRange: 'invalid-range' },
+    ]);
+    assert.equal(invalid.excludedSdkCalls, 0);
+    assert.equal(invalid.matches.length, 4);
+    assert.ok(invalid.matches.every((match) => match.versionGate === 'unresolved'));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('reads pnpm package links within the checkout and withholds versions from external links', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'paritydiff-sdk-links-'));
+  const external = await mkdtemp(join(tmpdir(), 'paritydiff-sdk-external-'));
+  try {
+    execFileSync('git', ['init', '-q'], { cwd: dir });
+    const store = join(dir, 'node_modules/.pnpm/fixture/node_modules/@fixture/sdk');
+    await mkdir(store, { recursive: true });
+    await mkdir(join(dir, 'node_modules/@fixture'), { recursive: true });
+    for (const path of [store, external])
+      await writeFile(
+        join(path, 'package.json'),
+        JSON.stringify({ name: '@fixture/sdk', version: '1.0.0' }),
+      );
+    await symlink(store, join(dir, 'node_modules/@fixture/sdk'), 'junction');
+    await symlink(external, join(dir, 'node_modules/external-sdk'), 'junction');
+    await writeFile(
+      join(dir, 'client.ts'),
+      "import SDK from '@fixture/sdk'; import External from 'external-sdk'; new SDK().items.create({}); new External().items.create({});",
+    );
+    const { scanLocalHttp } = await import('./local-check.mjs');
+    const report = await scanLocalHttp(
+      dir,
+      'api.example.com',
+      [{ id: 'sdk-change', method: 'POST', path: '/items' }],
+      [
+        {
+          packageName: '@fixture/sdk',
+          moduleSpecifiers: ['@fixture/sdk', 'external-sdk'],
+          symbol: 'items.create',
+          method: 'POST',
+          path: '/items',
+          affectedRange: '^1',
+        },
+      ],
+    );
+    assert.equal(report.matches.length, 2);
+    assert.equal(report.matches[0].installedVersion, '1.0.0');
+    assert.equal(report.matches[0].versionGate, 'affected');
+    assert.equal(report.matches[1].versionGate, 'unresolved');
+    assert.equal(report.matches[1].installedVersion, undefined);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+    await rm(external, { recursive: true, force: true });
   }
 });
 
@@ -705,6 +1137,20 @@ test('frames split stdio messages and recovers from malformed JSON', async () =>
   assert.equal(results[0].result.serverInfo.name, '@paritydiff/mcp');
   assert.equal(results[1].error.code, -32700);
   assert.deepEqual(results[2].result, {});
+});
+
+test('bounds response framing even when a valid request supplies a near-limit ID', async () => {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  let text = '';
+  output.on('data', (chunk) => {
+    text += chunk.toString();
+  });
+  const running = serve(input, output);
+  input.end(JSON.stringify({ ...initialize, id: 'x'.repeat(1024 * 1024 - 512) }) + '\n');
+  await running;
+  assert.ok(Buffer.byteLength(text) <= 1024 * 1024);
+  assert.equal(JSON.parse(text).error.code, -32603);
 });
 
 test('bounds incomplete stdio messages and rejects unterminated messages', async () => {

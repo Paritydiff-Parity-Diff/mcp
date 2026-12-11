@@ -4,7 +4,7 @@
     "paritydiff": {
       "type": "stdio",
       "command": "npx",
-      "args": ["-y", "@paritydiff/mcp@0.1.2"]
+      "args": ["-y", "@paritydiff/mcp@0.2.0"]
     }
   }
 }

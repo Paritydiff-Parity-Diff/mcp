@@ -1,0 +1,63 @@
+name: MCP release
+
+on:
+  push:
+    tags: ['mcp-v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mcp-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.repository == 'Paritydiff-Parity-Diff/mcp' && startsWith(github.ref, 'refs/tags/mcp-v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.11.0'
+          registry-url: https://registry.npmjs.org
+      - name: Require a release commit on main
+        run: git merge-base --is-ancestor HEAD origin/main
+      - name: Test the MCP protocol
+        run: |
+          npm ci --prefix tools/mcp --ignore-scripts
+          node --test tools/mcp/server.test.mjs
+      - name: Validate the tag and package contents
+        run: node tools/mcp/release.mjs pack
+      - name: Check for an identical published release
+        id: publication
+        run: node tools/mcp/release.mjs publication-status
+      - name: Publish using the npm trusted publisher
+        if: steps.publication.outputs.published != 'true'
+        run: npm publish "tmp/mcp-release/paritydiff-mcp-${GITHUB_REF_NAME#mcp-v}.tgz" --access public --provenance
+      - name: Verify public availability and archive integrity
+        run: node tools/mcp/release.mjs verify-published
+      - name: Attach the verified package to its GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          assets=("tmp/mcp-release/paritydiff-mcp-${GITHUB_REF_NAME#mcp-v}.tgz" tmp/mcp-release/SHA256SUMS tmp/mcp-release/server.json)
+          if ! gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release create "$GITHUB_REF_NAME" "${assets[@]}" --draft --verify-tag \
+              --title "ParityDiff MCP ${GITHUB_REF_NAME#mcp-v}" --generate-notes
+          elif [[ "$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft)" == true ]]; then
+            gh release upload "$GITHUB_REF_NAME" "${assets[@]}" --clobber
+          fi
+          if [[ "$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft)" == true ]]; then
+            gh release edit "$GITHUB_REF_NAME" --draft=false
+          fi
+          for asset in "${assets[@]}"; do gh release verify-asset "$GITHUB_REF_NAME" "$asset"; done

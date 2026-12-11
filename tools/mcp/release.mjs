@@ -10,8 +10,14 @@ const registry = JSON.parse(await readFile(resolve(directory, 'server.json'), 'u
 const source = await readFile(resolve(directory, 'server.mjs'), 'utf8');
 const command = process.argv[2];
 const tag = process.env.GITHUB_REF_NAME;
-const expectedRepository = 'soumik15630m/yc';
-assert.equal(process.env.GITHUB_REPOSITORY ?? expectedRepository, expectedRepository);
+const expectedRepository = 'Paritydiff-Parity-Diff/mcp';
+const publishingRepository = process.env.GITHUB_REPOSITORY ?? expectedRepository;
+assert.ok(
+  publishingRepository === expectedRepository ||
+    (publishingRepository === 'soumik15630m/yc' &&
+      ['pack', 'verify-published', 'registry-status'].includes(command)),
+  'npm publishing belongs to the public source repository',
+);
 assert.match(manifest.version, /^\d+\.\d+\.\d+$/);
 assert.equal(tag ?? 'mcp-v' + manifest.version, 'mcp-v' + manifest.version);
 assert.equal(manifest.name, '@paritydiff/mcp');
@@ -21,6 +27,7 @@ assert.equal(registry.packages[0].identifier, manifest.name);
 assert.ok(source.includes("version: '" + manifest.version + "'"));
 assert.equal(manifest.repository.url, 'git+https://github.com/' + expectedRepository + '.git');
 assert.equal(manifest.repository.directory, 'tools/mcp');
+assert.equal(registry.repository.url, 'https://github.com/' + expectedRepository);
 const filename = 'paritydiff-mcp-' + manifest.version + '.tgz';
 const output = resolve(directory, '../../tmp/mcp-release');
 
@@ -59,7 +66,7 @@ if (command === 'pack') {
 } else if (command === 'verify-published' || command === 'publication-status') {
   const bytes = await readFile(resolve(output, filename));
   const expected = 'sha512-' + createHash('sha512').update(bytes).digest('base64');
-  for (let attempt = 0; attempt < 12; attempt++) {
+  for (let attempt = 0; attempt < 36; attempt++) {
     const response = await fetch(
       'https://registry.npmjs.org/@paritydiff%2fmcp/' + manifest.version,
       {
@@ -87,6 +94,32 @@ if (command === 'pack') {
     await new Promise((done) => setTimeout(done, 5000));
   }
   throw new Error('Version is unavailable publicly. Inspect npm staged releases before retrying.');
+} else if (command === 'registry-status') {
+  const name = encodeURIComponent(registry.name);
+  const response = await fetch(
+    `https://registry.modelcontextprotocol.io/v0.1/servers/${name}/versions/${registry.version}`,
+    { redirect: 'error', signal: AbortSignal.timeout(15000) },
+  );
+  if (response.status === 404) {
+    await response.body?.cancel();
+    if (process.env.GITHUB_OUTPUT) await appendFile(process.env.GITHUB_OUTPUT, 'published=false\n');
+  } else {
+    assert.equal(response.status, 200, 'Unexpected official MCP Registry response');
+    const { server, _meta } = await response.json();
+    for (const key of [
+      'name',
+      'version',
+      'description',
+      'title',
+      'websiteUrl',
+      'repository',
+      'packages',
+    ])
+      assert.deepEqual(server[key], registry[key]);
+    assert.equal(_meta['io.modelcontextprotocol.registry/official'].status, 'active');
+    if (process.env.GITHUB_OUTPUT) await appendFile(process.env.GITHUB_OUTPUT, 'published=true\n');
+    console.log('Verified active official MCP Registry entry');
+  }
 } else {
-  throw new Error('Use pack, publication-status or verify-published');
+  throw new Error('Use pack, publication-status, verify-published or registry-status');
 }

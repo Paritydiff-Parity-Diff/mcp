@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
-import { readFile, mkdir, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 
@@ -12,7 +14,33 @@ if (!process.argv.includes('--live'))
 const startedAt = new Date().toISOString();
 const entry = fileURLToPath(new URL('./server.mjs', import.meta.url));
 const execute = promisify(execFile);
-const child = spawn(process.execPath, [entry], {
+const examples = {
+  sentry: {
+    release: {
+      id: 'rel_f6333c1d754669f3b083e618f3d408f2363a13b28d43c0fdc3e0b5dfb4fdece6',
+      recordedChanges: 4,
+    },
+    change: {
+      id: 'chg_d3d957cfc890afd81ec1bd14cef0ce3a537bc6b87aa5a27a00122dba0ee325c3',
+      path: '/api/0/organizations/{organization_id_or_slug}/replays/',
+      method: 'GET',
+    },
+  },
+  openai: {
+    release: {
+      id: 'rel_db977261b231ddaa68e61b190a8bcc2e0c9c44e51595682cc2db3e00c6c9966e',
+      recordedChanges: 51,
+    },
+    change: {
+      id: 'chg_cfb139de03774be33e6c11da74d04fb44a26ac3f654a23d6da4ad1e2b48028a5',
+      path: '/responses/compact',
+      method: 'POST',
+    },
+  },
+};
+const localDirectory = await mkdtemp(join(tmpdir(), 'paritydiff-mcp-e2e-'));
+await execute('git', ['init', '-q'], { cwd: localDirectory, timeout: 10000, windowsHide: true });
+const child = spawn(process.execPath, [entry, '--allow-local-repo', localDirectory], {
   stdio: ['pipe', 'pipe', 'pipe'],
   windowsHide: true,
 });
@@ -154,7 +182,15 @@ try {
     const tools = (await rpc('tools/list')).result.tools;
     assert.deepEqual(
       tools.map((tool) => tool.name),
-      ['list_apis', 'get_api', 'get_provider_migration', 'list_releases', 'list_release_changes'],
+      [
+        'list_apis',
+        'get_api',
+        'list_sdk_mappings',
+        'get_provider_migration',
+        'list_releases',
+        'list_release_changes',
+        'check_local_call_sites',
+      ],
     );
     return { tools: tools.length };
   });
@@ -188,6 +224,24 @@ try {
         latestCapture: evidence.data.latestSpec?.lastCapturedAt,
       };
     });
+  if (process.argv.includes('--sdk-mappings'))
+    await check('SDK mappings match the deployed public API', async () => {
+      const evidence = await call('list_sdk_mappings', { vendor: 'openai', limit: 1 });
+      assert.match(evidence.data.revision, /^[a-f0-9]{64}$/);
+      assert.ok(Array.isArray(evidence.data.data));
+      assert.ok(evidence.data.data.length <= 1);
+      if (evidence.data.nextCursor) {
+        const next = await call('list_sdk_mappings', {
+          vendor: 'openai',
+          limit: 1,
+          cursor: evidence.data.nextCursor,
+        });
+        assert.equal(next.data.revision, evidence.data.revision);
+        assert.ok(next.data.data.length > 0);
+        assert.notDeepEqual(next.data.data, evidence.data.data);
+      }
+      return { records: evidence.data.data.length, hasMore: Boolean(evidence.data.nextCursor) };
+    });
   let releases;
   await check('Sentry release page matches direct API', async () => {
     releases = await call('list_releases', { vendor: 'sentry', limit: 2 });
@@ -215,12 +269,7 @@ try {
   await check(
     'release check CLI matches the direct public release and exits with its classification',
     async () => {
-      const example = JSON.parse(
-        await readFile(
-          new URL('../../apps/app/src/playground/openai-example.json', import.meta.url),
-          'utf8',
-        ),
-      );
+      const example = examples.openai;
       const release = example.release.id;
       const source =
         'https://api.paritydiff.com/v1/public/apis/openai/releases/' + encodeURIComponent(release);
@@ -255,12 +304,7 @@ try {
     },
   );
   for (const vendor of ['sentry', 'openai']) {
-    const example = JSON.parse(
-      await readFile(
-        new URL(`../../apps/app/src/playground/${vendor}-example.json`, import.meta.url),
-        'utf8',
-      ),
-    );
+    const example = examples[vendor];
     const found = [];
     let cursor;
     for (let page = 1; page <= 3; page++) {
@@ -298,6 +342,67 @@ try {
         };
       },
     );
+    if (vendor === 'openai') {
+      await check(
+        'opt-in local MCP scan matches a synthetic caller against live captured evidence',
+        async () => {
+          const api = await call('get_api', { vendor });
+          assert.match(api.data.httpBase, /^[a-zA-Z0-9.-]+(?::\d+)?$/);
+          const captured = await direct(
+            'https://api.paritydiff.com/v1/public/apis/' +
+              vendor +
+              '/releases/' +
+              example.release.id,
+          );
+          const override = captured.httpTargets?.overrides.find(
+            (entry) => entry.path === example.change.path && entry.method === example.change.method,
+          );
+          const target = (override?.targets ?? captured.httpTargets?.targets)?.[0];
+          const path = example.change.path.replace(/\{[^}]+\}/g, 'synthetic-organization');
+          const url =
+            (target ? target.origin + target.basePath : 'https://' + api.data.httpBase) +
+            path +
+            '?fixture_secret=synthetic-only';
+          await writeFile(
+            join(localDirectory, 'client.ts'),
+            'fetch(' +
+              JSON.stringify(url) +
+              ', { method: ' +
+              JSON.stringify(example.change.method) +
+              ' });\n',
+          );
+          const result = await rpc('tools/call', {
+            name: 'check_local_call_sites',
+            arguments: { vendor, release: example.release.id, confirmLocalRead: true },
+          });
+          assert.equal(result.result?.isError, undefined);
+          const report = JSON.parse(result.result.content[0].text);
+          assert.equal(report.releaseId, example.release.id);
+          assert.equal(report.repositoryScanned, true);
+          assert.equal(report.local.findingsComplete, true);
+          assert.equal(report.local.httpMatchingAvailable, true);
+          if (captured.httpTargets)
+            assert.equal(report.local.httpTargetsComplete, captured.httpTargets.complete);
+          assert.equal(report.local.truncated, false);
+          assert.ok(
+            report.local.matches.some(
+              (match) =>
+                match.file === 'client.ts' &&
+                match.line === 1 &&
+                match.findingIds.includes(example.change.id),
+            ),
+          );
+          assert.ok(!JSON.stringify(report).includes('fixture_secret'));
+          assert.ok(!JSON.stringify(report).includes('synthetic-only'));
+          assert.ok(!JSON.stringify(report).includes(localDirectory));
+          return {
+            matchedFinding: example.change.id,
+            scannedFiles: report.local.scannedFiles,
+            scope: report.scope,
+          };
+        },
+      );
+    }
     if (vendor === 'sentry') {
       await check('exact endpoint filter matches the direct-page subset', async () => {
         const evidence = await call('list_release_changes', {
@@ -355,6 +460,8 @@ try {
   });
   lines.close();
   for (const pending of waiting.values()) clearTimeout(pending.timer);
+  assert.match(relative(tmpdir(), localDirectory), /^paritydiff-mcp-e2e-[a-zA-Z0-9]+$/);
+  await rm(localDirectory, { recursive: true, force: true });
 }
 const report = {
   startedAt,

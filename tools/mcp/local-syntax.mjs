@@ -194,7 +194,7 @@ export function localCalls(file, source, sdkMappings = []) {
         unresolvedCalls++;
         return;
       }
-      for (const mapping of mappings) calls.push({ line, sdk: mapping });
+      for (const mapping of mappings) calls.push({ line, sdk: mapping, sdkModule: callee.module });
       return;
     }
     let endpoint, methodValues;
